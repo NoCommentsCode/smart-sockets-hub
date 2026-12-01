@@ -1,0 +1,1055 @@
+openapi: 3.0.3
+
+info:
+  title: Smart Sockets Hub — BFF API
+  version: 1.0.0
+  description: |
+    BFF-слой веб-панели умных розеток. Браузер и внешние клиенты работают только
+    с этим API; к контроллерам ESP32 ходит сам хаб, подставляя `X-API-Key`.
+
+    ## Авторизация
+    `POST /api/auth/login` устанавливает httpOnly-cookie `access_token` (JWT).
+    Дальше запросы авторизуются одним из двух способов (достаточно любого):
+    - Cookie `access_token=<JWT>` — браузер и Apidog отправляют её автоматически;
+    - Заголовок `Authorization: Bearer <JWT>`.
+
+    Токен в теле ответа логина **не возвращается** — только в `Set-Cookie`.
+
+    ## Роли
+    - `user` — просмотр и управление розетками, редактирование конфига контроллеров, свой профиль;
+    - `admin` — дополнительно: сканирование сети, удаление контроллеров, CRUD пользователей.
+
+    Проверка ролей выполняется на сервере, не-админ получает `403`.
+
+    ## Два разных ID розетки
+    - `id` (PK в БД хаба) — используется в `POST /api/relays/{relay_pk}/state`;
+    - `relay_id` (локальный ID на ESP32) — используется в конфиге, `relays[].id`.
+
+    Оба приходят в `GET /api/controllers`. Не путайте их.
+
+    ## Форматы ошибок
+    - Прикладные ошибки: `{"detail": "текст ошибки"}`;
+    - Ошибки валидации Pydantic: `{"detail": [{"loc": [...], "msg": "...", "type": "..."}]}` с кодом `422`.
+
+    ## Особенности
+    - Эндпоинты `/config` читают и пишут данные **на самом устройстве**, контроллер должен быть онлайн (иначе `503`).
+    - `default_state` применяется при следующей перезагрузке ESP32 и не переключает розетку немедленно.
+    - Удаление онлайн-контроллера из БД временно: следующий автоскан найдёт его снова.
+  license:
+    name: MIT
+
+servers:
+  - url: http://localhost:8000
+    description: Хаб на локальной машине
+  - url: http://192.168.1.64:8000
+    description: Raspberry Pi в локальной сети (подставьте свой IP)
+
+tags:
+  - name: Auth
+    description: Вход, выход, текущий пользователь и профиль
+  - name: Users
+    description: Управление учётными записями (только admin)
+  - name: Controllers
+    description: Контроллеры ESP32 и их конфигурация
+  - name: Relays
+    description: Управление розетками
+  - name: System
+    description: Сканирование сети и принудительный опрос
+
+security:
+  - cookieAuth: []
+  - bearerAuth: []
+
+paths:
+
+  /api/auth/login:
+    post:
+      tags: [Auth]
+      summary: Вход в систему
+      description: |
+        Проверяет логин/пароль и устанавливает httpOnly-cookie `access_token`.
+        Apidog сохраняет cookie автоматически для домена сервера.
+      operationId: login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+            examples:
+              admin:
+                summary: Первый администратор из .env
+                value:
+                  username: admin
+                  password: Str0ng!Passw0rd
+              user:
+                summary: Обычный пользователь
+                value:
+                  username: masha
+                  password: User123456
+      responses:
+        '200':
+          description: Успешный вход
+          headers:
+            Set-Cookie:
+              description: 'access_token=<JWT>; HttpOnly; SameSite=Lax; Path=/; Max-Age=43200'
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+        '401':
+          description: Неверный логин или пароль, либо аккаунт отключён
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                detail: Неверный логин или пароль
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/auth/logout:
+    post:
+      tags: [Auth]
+      summary: Выход
+      description: Удаляет cookie `access_token`. Работает и без авторизации.
+      operationId: logout
+      security: []
+      responses:
+        '200':
+          description: Cookie удалена
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+
+  /api/auth/me:
+    get:
+      tags: [Auth]
+      summary: Текущий пользователь
+      operationId: getMe
+      responses:
+        '200':
+          description: Данные текущего пользователя
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserOut'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    patch:
+      tags: [Auth]
+      summary: Сменить свой логин и/или пароль
+      description: |
+        Доступно всем авторизованным, включая `user`.
+        Требует подтверждения текущим паролем. Нужно передать хотя бы одно
+        из полей `username` / `new_password`.
+      operationId: updateMe
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProfileUpdate'
+            examples:
+              passwordOnly:
+                summary: Только смена пароля
+                value:
+                  current_password: Str0ng!Passw0rd
+                  new_password: NewStr0ng!Pass
+              both:
+                summary: Смена логина и пароля
+                value:
+                  current_password: Str0ng!Passw0rd
+                  username: dmitry
+                  new_password: NewStr0ng!Pass
+      responses:
+        '200':
+          description: Профиль обновлён
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserOut'
+        '400':
+          description: Ошибка валидации бизнес-логики
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                wrongPassword:
+                  value: { detail: Текущий пароль указан неверно }
+                nothing:
+                  value: { detail: Укажите новый логин или новый пароль }
+                taken:
+                  value: { detail: Такой логин уже занят }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/users:
+    get:
+      tags: [Users]
+      summary: Список пользователей
+      description: Только `admin`.
+      operationId: listUsers
+      responses:
+        '200':
+          description: Все учётные записи
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/UserOut'
+              example:
+                - { id: 1, username: admin, role: admin, is_active: true }
+                - { id: 2, username: masha, role: user, is_active: true }
+                - { id: 3, username: guest, role: user, is_active: false }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [Users]
+      summary: Создать пользователя
+      description: Только `admin`. Логин должен быть уникальным.
+      operationId: createUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserCreate'
+            examples:
+              regular:
+                summary: Обычный пользователь
+                value: { username: masha, password: User123456, role: user }
+              administrator:
+                summary: Второй администратор
+                value: { username: dmitry, password: Adm1nPass!, role: admin }
+      responses:
+        '201':
+          description: Пользователь создан
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserOut'
+        '400':
+          description: Логин уже занят
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                detail: Такой логин уже занят
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/users/{user_id}:
+    parameters:
+      - $ref: '#/components/parameters/UserId'
+    patch:
+      tags: [Users]
+      summary: Изменить пользователя
+      description: |
+        Только `admin`. Все поля опциональны: отправляйте только то, что меняете.
+        Пустой/отсутствующий `password` означает «пароль не менять».
+        Нельзя убрать последнего активного администратора.
+      operationId: updateUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserUpdate'
+            examples:
+              rename:
+                summary: Сменить логин
+                value: { username: maria }
+              resetPassword:
+                summary: Сбросить пароль
+                value: { password: Reset12345 }
+              deactivate:
+                summary: Отключить аккаунт
+                value: { is_active: false }
+              promote:
+                summary: Выдать роль админа
+                value: { role: admin }
+      responses:
+        '200':
+          description: Пользователь обновлён
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserOut'
+        '400':
+          description: Нарушение бизнес-правила
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                lastAdmin:
+                  value: { detail: Нельзя убрать последнего администратора }
+                taken:
+                  value: { detail: Такой логин уже занят }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/UserNotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+    delete:
+      tags: [Users]
+      summary: Удалить пользователя
+      description: Только `admin`. Нельзя удалить себя и последнего активного администратора.
+      operationId: deleteUser
+      responses:
+        '204':
+          description: Удалено, тело ответа пустое
+        '400':
+          description: Нарушение бизнес-правила
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                self:
+                  value: { detail: Нельзя удалить самого себя }
+                lastAdmin:
+                  value: { detail: Нельзя убрать последнего администратора }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/UserNotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/controllers:
+    get:
+      tags: [Controllers]
+      summary: Список контроллеров с розетками
+      description: |
+        Основной эндпоинт дашборда. Данные читаются из кэша в БД, который
+        обновляют фоновые задачи discovery и poller.
+        `id` розетки — PK хаба, `relay_id` — локальный ID на ESP32.
+      operationId: listControllers
+      responses:
+        '200':
+          description: Все известные контроллеры
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ControllerOut'
+              example:
+                - id: 1
+                  ip: 192.168.1.42
+                  name: Кухня
+                  version: 1.1.0
+                  is_online: true
+                  relays:
+                    - { id: 1, relay_id: 1, name: Чайник, state: false }
+                    - { id: 2, relay_id: 2, name: Подсветка, state: true }
+                - id: 2
+                  ip: 192.168.1.77
+                  name: Старая розетка
+                  version: 1.0.0
+                  is_online: false
+                  relays:
+                    - { id: 3, relay_id: 1, name: Розетка 1, state: false }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/controllers/{controller_id}/config:
+    parameters:
+      - $ref: '#/components/parameters/ControllerId'
+    get:
+      tags: [Controllers]
+      summary: Прочитать конфиг с устройства
+      description: |
+        Доступно всем авторизованным. Запрос проксируется на ESP32
+        (`GET /api/device/config`), контроллер должен быть онлайн.
+      operationId: getControllerConfig
+      responses:
+        '200':
+          description: Актуальный конфиг устройства
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ControllerConfigOut'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/ControllerNotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '502':
+          $ref: '#/components/responses/DeviceUnavailable'
+        '503':
+          $ref: '#/components/responses/ControllerOffline'
+    patch:
+      tags: [Controllers]
+      summary: Переименовать контроллер/розетки и задать default_state
+      description: |
+        Доступно всем авторизованным. Отправляются только изменённые поля.
+        В каждом элементе `relays` обязателен `id` (локальный ID на устройстве)
+        и хотя бы одно из `name` / `default_state`.
+
+        Изменения записываются в `device_config.json` на флеше ESP32.
+        `default_state` применится при следующей перезагрузке устройства и
+        **не переключает розетку сейчас**. Имена сразу синхронизируются в БД хаба.
+      operationId: updateControllerConfig
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ControllerConfigUpdate'
+            examples:
+              full:
+                summary: Имя устройства и две розетки
+                value:
+                  device_name: Кухня
+                  relays:
+                    - { id: 1, name: Чайник }
+                    - { id: 2, name: Подсветка, default_state: true }
+              nameOnly:
+                summary: Только имя контроллера
+                value:
+                  device_name: Гостиная
+              defaultsOnly:
+                summary: Только состояния по умолчанию
+                value:
+                  relays:
+                    - { id: 1, default_state: true }
+                    - { id: 3, default_state: false }
+      responses:
+        '200':
+          description: Обновлённый конфиг устройства
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ControllerConfigOut'
+        '400':
+          description: Нечего обновлять или ошибка валидации на устройстве
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                nothing:
+                  value: { detail: Нет изменений для сохранения }
+                unknownRelay:
+                  value: { detail: 'Не удалось сохранить конфиг: HTTP 400: Unknown relay id: 9' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/ControllerNotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '502':
+          $ref: '#/components/responses/DeviceUnavailable'
+        '503':
+          $ref: '#/components/responses/ControllerOffline'
+
+  /api/controllers/{controller_id}/all:
+    parameters:
+      - $ref: '#/components/parameters/ControllerId'
+    post:
+      tags: [Controllers]
+      summary: Включить/выключить все розетки контроллера
+      operationId: setControllerAll
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StateRequest'
+            examples:
+              on:
+                summary: Включить все
+                value: { state: true }
+              off:
+                summary: Выключить все
+                value: { state: false }
+      responses:
+        '200':
+          description: Команда применена, состояния обновлены в БД
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/ControllerNotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '502':
+          $ref: '#/components/responses/DeviceUnavailable'
+
+  /api/controllers/{controller_id}:
+    parameters:
+      - $ref: '#/components/parameters/ControllerId'
+    delete:
+      tags: [Controllers]
+      summary: Удалить контроллер из БД
+      description: |
+        Только `admin`. Розетки удаляются каскадом.
+        Если устройство сейчас в сети, следующий автоскан найдёт его заново —
+        удаление рассчитано на давно неактивные устройства.
+      operationId: deleteController
+      responses:
+        '204':
+          description: Удалено, тело ответа пустое
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/ControllerNotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/relays/{relay_pk}/state:
+    parameters:
+      - $ref: '#/components/parameters/RelayPk'
+    post:
+      tags: [Relays]
+      summary: Переключить одну розетку
+      description: |
+        `relay_pk` — **первичный ключ в БД хаба** (поле `id` из
+        `GET /api/controllers`), а не `relay_id` устройства.
+      operationId: setRelayState
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StateRequest'
+            examples:
+              on:
+                value: { state: true }
+              off:
+                value: { state: false }
+      responses:
+        '200':
+          description: Новое состояние розетки
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RelayOut'
+              example:
+                id: 1
+                relay_id: 1
+                name: Чайник
+                state: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/RelayNotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '502':
+          $ref: '#/components/responses/DeviceUnavailable'
+
+  /api/relays/all:
+    post:
+      tags: [Relays]
+      summary: Включить/выключить все розетки всех контроллеров
+      description: |
+        Обходит все контроллеры по очереди. Недоступные помечаются offline
+        и попадают в массив `failed`; остальные продолжают обрабатываться.
+      operationId: setAllRelays
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StateRequest'
+        examples:
+          on:
+            value: { state: true }
+          off:
+            value: { state: false }
+      responses:
+        '200':
+          description: Результат массового переключения
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkStateResponse'
+              examples:
+                allOk:
+                  summary: Все устройства ответили
+                  value: { ok: true, failed: [] }
+                partial:
+                  summary: Часть устройств недоступна
+                  value: { ok: false, failed: [192.168.1.77] }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/refresh:
+    post:
+      tags: [System]
+      summary: Принудительно опросить все контроллеры
+      description: Немедленный запуск poller вне расписания. Доступно всем авторизованным.
+      operationId: refreshStatuses
+      responses:
+        '200':
+          description: Опрос выполнен
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/scan:
+    post:
+      tags: [System]
+      summary: Просканировать локальную сеть
+      description: |
+        Только `admin`. TCP-проба порта устройств по всей подсети + идентификация
+        через `/api/device/info`. Найденные контроллеры и розетки сохраняются в БД,
+        ненайденные помечаются offline. Может занимать несколько секунд.
+      operationId: scanNetwork
+      responses:
+        '200':
+          description: Количество найденных контроллеров
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScanResponse'
+              example:
+                found: 2
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+components:
+
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: access_token
+      description: |
+        JWT в httpOnly-cookie. Устанавливается при `POST /api/auth/login`.
+        Apidog хранит и отправляет cookie автоматически.
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Тот же JWT в заголовке `Authorization: Bearer <token>`.
+        Значение можно взять из `Set-Cookie` ответа логина.
+
+  parameters:
+    ControllerId:
+      name: controller_id
+      in: path
+      required: true
+      description: PK контроллера в БД хаба
+      schema:
+        type: integer
+        minimum: 1
+      example: 1
+    RelayPk:
+      name: relay_pk
+      in: path
+      required: true
+      description: PK розетки в БД хаба (поле `id`, NOT `relay_id`)
+      schema:
+        type: integer
+        minimum: 1
+      example: 1
+    UserId:
+      name: user_id
+      in: path
+      required: true
+      description: PK пользователя
+      schema:
+        type: integer
+        minimum: 1
+      example: 2
+
+  schemas:
+
+    UserRole:
+      type: string
+      enum: [admin, user]
+      example: user
+
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          example: admin
+        password:
+          type: string
+          format: password
+          example: Str0ng!Passw0rd
+
+    LoginResponse:
+      type: object
+      required: [user]
+      properties:
+        user:
+          $ref: '#/components/schemas/UserOut'
+      example:
+        user: { id: 1, username: admin, role: admin, is_active: true }
+
+    UserOut:
+      type: object
+      required: [id, username, role, is_active]
+      properties:
+        id:
+          type: integer
+          example: 1
+        username:
+          type: string
+          example: admin
+        role:
+          $ref: '#/components/schemas/UserRole'
+        is_active:
+          type: boolean
+          example: true
+
+    UserCreate:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          minLength: 3
+          maxLength: 64
+          example: masha
+        password:
+          type: string
+          format: password
+          minLength: 6
+          maxLength: 72
+          description: bcrypt ограничен 72 байтами
+          example: User123456
+        role:
+          $ref: '#/components/schemas/UserRole'
+
+    UserUpdate:
+      type: object
+      minProperties: 1
+      properties:
+        username:
+          type: string
+          minLength: 3
+          maxLength: 64
+        password:
+          type: string
+          format: password
+          minLength: 6
+          maxLength: 72
+        role:
+          $ref: '#/components/schemas/UserRole'
+        is_active:
+          type: boolean
+
+    ProfileUpdate:
+      type: object
+      required: [current_password]
+      properties:
+        current_password:
+          type: string
+          format: password
+          description: Обязателен для любых изменений
+          example: Str0ng!Passw0rd
+        username:
+          type: string
+          minLength: 3
+          maxLength: 64
+        new_password:
+          type: string
+          format: password
+          minLength: 6
+          maxLength: 72
+
+    RelayOut:
+      type: object
+      required: [id, relay_id, name, state]
+      properties:
+        id:
+          type: integer
+          description: PK в БД хаба — используется в /api/relays/{relay_pk}/state
+          example: 1
+        relay_id:
+          type: integer
+          description: Локальный ID на ESP32 — используется в конфиге
+          example: 1
+        name:
+          type: string
+          example: Чайник
+        state:
+          type: boolean
+          description: Текущее состояние (кэш из БД)
+          example: false
+
+    ControllerOut:
+      type: object
+      required: [id, ip, name, version, is_online, relays]
+      properties:
+        id:
+          type: integer
+          example: 1
+        ip:
+          type: string
+          example: 192.168.1.42
+        name:
+          type: string
+          example: Кухня
+        version:
+          type: string
+          example: 1.1.0
+        is_online:
+          type: boolean
+          example: true
+        relays:
+          type: array
+          items:
+            $ref: '#/components/schemas/RelayOut'
+
+    RelayConfigOut:
+      type: object
+      required: [id, name, default_state]
+      properties:
+        id:
+          type: integer
+          description: Локальный ID розетки на устройстве
+          example: 1
+        name:
+          type: string
+          maxLength: 32
+          example: Чайник
+        default_state:
+          type: boolean
+          description: Состояние при загрузке устройства
+          example: false
+
+    ControllerConfigOut:
+      type: object
+      required: [device_name, relays]
+      properties:
+        device_name:
+          type: string
+          maxLength: 32
+          example: Кухня
+        relays:
+          type: array
+          items:
+            $ref: '#/components/schemas/RelayConfigOut'
+      example:
+        device_name: Кухня
+        relays:
+          - { id: 1, name: Чайник, default_state: false }
+          - { id: 2, name: Подсветка, default_state: true }
+
+    RelayConfigItem:
+      type: object
+      required: [id]
+      description: Хотя бы одно из name / default_state обязательно
+      properties:
+        id:
+          type: integer
+          description: Локальный ID розетки на устройстве (relay_id)
+          example: 1
+        name:
+          type: string
+          minLength: 1
+          maxLength: 32
+        default_state:
+          type: boolean
+
+    ControllerConfigUpdate:
+      type: object
+      minProperties: 1
+      properties:
+        device_name:
+          type: string
+          minLength: 1
+          maxLength: 32
+        relays:
+          type: array
+          items:
+            $ref: '#/components/schemas/RelayConfigItem'
+
+    StateRequest:
+      type: object
+      required: [state]
+      properties:
+        state:
+          type: boolean
+          description: true — включить, false — выключить
+          example: true
+
+    OkResponse:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+          example: true
+
+    ScanResponse:
+      type: object
+      required: [found]
+      properties:
+        found:
+          type: integer
+          description: Сколько контроллеров найдено и сохранено
+          example: 2
+
+    BulkStateResponse:
+      type: object
+      required: [ok, failed]
+      properties:
+        ok:
+          type: boolean
+          description: true, если все контроллеры ответили
+        failed:
+          type: array
+          items:
+            type: string
+          description: IP недоступных контроллеров
+          example: []
+
+    ErrorResponse:
+      type: object
+      required: [detail]
+      properties:
+        detail:
+          type: string
+          example: Контроллер не найден
+
+    ValidationErrorItem:
+      type: object
+      required: [loc, msg, type]
+      properties:
+        loc:
+          type: array
+          items:
+            oneOf:
+              - type: string
+              - type: integer
+          example: [body, password]
+        msg:
+          type: string
+          example: String should have at least 6 characters
+        type:
+          type: string
+          example: string_too_short
+
+    ValidationErrorResponse:
+      type: object
+      required: [detail]
+      properties:
+        detail:
+          type: array
+          items:
+            $ref: '#/components/schemas/ValidationErrorItem'
+
+  responses:
+    Unauthorized:
+      description: Нет или недействителен токен, либо аккаунт отключён
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            missing:
+              value: { detail: Не авторизован }
+            invalid:
+              value: { detail: Недействительный токен }
+            inactive:
+              value: { detail: Пользователь не найден или отключён }
+    Forbidden:
+      description: Недостаточно прав — требуется роль admin
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            detail: Только для администраторов
+    ValidationError:
+      description: Ошибка валидации Pydantic (тело, путь или параметры)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ValidationErrorResponse'
+          example:
+            detail:
+              - loc: [body, password]
+                msg: String should have at least 6 characters
+                type: string_too_short
+    ControllerNotFound:
+      description: Контроллер с таким id не найден в БД
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            detail: Контроллер не найден
+    RelayNotFound:
+      description: Розетка с таким PK не найдена в БД
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            detail: Розетка не найдена
+    UserNotFound:
+      description: Пользователь не найден
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            detail: Пользователь не найден
+    ControllerOffline:
+      description: Контроллер помечен как offline — конфиг недоступен
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            detail: Контроллер не в сети
+    DeviceUnavailable:
+      description: Устройство не ответило или вернуло ошибку
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            relay:
+              value: { detail: Контроллер недоступен }
+            configRead:
+              value: { detail: 'Не удалось получить конфиг: ConnectTimeout' }
+            configWrite:
+              value: { detail: 'Не удалось сохранить конфиг: HTTP 400: Unknown relay id: 9' }
