@@ -1,4 +1,4 @@
-console.log("app.js v4");
+console.log("app.js v6");
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s).replace(/[&<>"']/g,
@@ -46,7 +46,7 @@ function toast(message, type = "info") {
 }
 
 /* ---------- Модалки ---------- */
-function openModal({ title, subtitle = "", body, okText = "Сохранить", cancelText = "Отменить", danger = false, onSubmit }) {
+function openModal({ title, subtitle = "", body, okText = "Сохранить", cancelText = "Отменить", danger = false, onSubmit, onMount }) {
   return new Promise((resolve) => {
     const overlay = document.createElement("div");
     overlay.className = "modal-overlay";
@@ -105,6 +105,7 @@ function openModal({ title, subtitle = "", body, okText = "Сохранить", 
 
     requestAnimationFrame(() => {
       overlay.classList.add("open");
+      if (onMount) onMount(form, overlay);
       const first = overlay.querySelector("input, select") || okBtn;
       first.focus();
     });
@@ -228,6 +229,171 @@ function initLogin() {
 }
 
 /* ---------- Настройки контроллера ---------- */
+
+const TZ_OPTIONS = [
+  [-480, "UTC−8 — Лос-Анджелес (зима)"],
+  [-420, "UTC−7 — Денвер (зима)"],
+  [-360, "UTC−6 — Чикаго (зима)"],
+  [-300, "UTC−5 — Нью-Йорк (зима)"],
+  [-180, "UTC−3 — Сан-Паулу"],
+  [0, "UTC±0 — Лондон (зима)"],
+  [60, "UTC+1 — Берлин, Париж (зима)"],
+  [120, "UTC+2 — Калининград, Афины"],
+  [180, "UTC+3 — Москва, Минск, Стамбул"],
+  [210, "UTC+3:30 — Тегеран"],
+  [240, "UTC+4 — Самара, Дубай, Тбилиси"],
+  [270, "UTC+4:30 — Кабул"],
+  [300, "UTC+5 — Екатеринбург, Алматы"],
+  [330, "UTC+5:30 — Индия"],
+  [345, "UTC+5:45 — Непал"],
+  [360, "UTC+6 — Омск"],
+  [390, "UTC+6:30 — Янгон"],
+  [420, "UTC+7 — Красноярск, Бангкок"],
+  [480, "UTC+8 — Иркутск, Пекин"],
+  [540, "UTC+9 — Якутск, Токио"],
+  [600, "UTC+10 — Владивосток, Сидней"],
+  [660, "UTC+11 — Магадан"],
+  [720, "UTC+12 — Камчатка"],
+];
+
+const NTP_INTERVALS = [
+  [3600, "Каждый час"],
+  [10800, "Каждые 3 часа"],
+  [21600, "Каждые 6 часов"],
+  [43200, "Каждые 12 часов"],
+  [86400, "Раз в сутки"],
+];
+
+function tzLabel(minutes) {
+  const sign = minutes < 0 ? "-" : "+";
+  const abs = Math.abs(minutes);
+  const h = String(Math.floor(abs / 60)).padStart(2, "0");
+  const m = String(abs % 60).padStart(2, "0");
+  return `UTC${sign}${h}:${m}`;
+}
+
+function minutesOf(hhmm) {
+  const [h, m] = hhmm.split(":").map(Number);
+  return h * 60 + m;
+}
+
+function hhmmOf(minutes) {
+  return `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+}
+
+/* Та же нормализация, что в прошивке: сортировка, склейка повторов,
+   склейка через полночь. Показываем результат до сохранения. */
+function normalizeSchedule(events) {
+  const map = new Map();
+  for (const e of events) {
+    if (!/^\d{2}:\d{2}$/.test(e.time)) return { error: "Некорректное время" };
+    const minute = minutesOf(e.time);
+    if (minute > 1439) return { error: `Время вне диапазона: ${e.time}` };
+    if (map.has(minute) && map.get(minute) !== e.state) {
+      return { error: `Два разных действия в ${e.time}` };
+    }
+    map.set(minute, e.state);
+  }
+  const out = [];
+  for (const minute of [...map.keys()].sort((a, b) => a - b)) {
+    const state = map.get(minute);
+    if (out.length && out[out.length - 1].state === state) continue;
+    out.push({ time: hhmmOf(minute), state });
+  }
+  if (out.length > 1 && out[0].state === out[out.length - 1].state) out.shift();
+  return { events: out, dropped: events.length - out.length };
+}
+
+function scheduleRowHtml(event) {
+  return `
+    <div class="sched-row">
+      <input type="time" class="sched-time" value="${esc(event.time || "08:00")}" step="60">
+      <select class="sched-state">
+        <option value="on" ${event.state ? "selected" : ""}>Включить</option>
+        <option value="off" ${event.state ? "" : "selected"}>Выключить</option>
+      </select>
+      <button type="button" class="icon-btn danger sched-del" title="Удалить событие" aria-label="Удалить событие">🗑</button>
+    </div>`;
+}
+
+function readScheduleRows(block) {
+  return [...block.querySelectorAll(".sched-row")].map((row) => ({
+    time: row.querySelector(".sched-time").value,
+    state: row.querySelector(".sched-state").value === "on",
+  }));
+}
+
+function updateSchedulePreview(block) {
+  const preview = block.querySelector(".sched-preview");
+  const rows = readScheduleRows(block);
+  const filled = rows.filter((e) => e.time);
+  if (filled.length !== rows.length) {
+    preview.className = "sched-preview error";
+    preview.textContent = "⚠ Заполните время во всех событиях";
+    return;
+  }
+  const result = normalizeSchedule(filled);
+  if (result.error) {
+    preview.className = "sched-preview error";
+    preview.textContent = "⚠ " + result.error;
+    return;
+  }
+  if (!result.events.length) {
+    preview.className = "sched-preview muted";
+    preview.textContent = "Событий нет — расписание ничего не делает";
+    return;
+  }
+  preview.className = "sched-preview";
+  const chain = result.events.map((e) => `${e.time} ${e.state ? "ВКЛ" : "ВЫКЛ"}`).join(" → ");
+  preview.textContent = chain + (result.dropped > 0 ? `  (убрано повторов: ${result.dropped})` : "");
+}
+
+function wireScheduleBlock(block) {
+  const enabled = block.querySelector(".sched-enabled");
+  const wrap = block.querySelector(".sched-wrap");
+  const list = block.querySelector(".sched-list");
+
+  const wireRows = () => {
+    block.querySelectorAll(".sched-row").forEach((row) => {
+      row.querySelector(".sched-del").onclick = () => { row.remove(); updateSchedulePreview(block); };
+      row.querySelector(".sched-time").oninput = () => updateSchedulePreview(block);
+      row.querySelector(".sched-state").onchange = () => updateSchedulePreview(block);
+    });
+  };
+
+  block.querySelector(".sched-add").onclick = () => {
+    const rows = readScheduleRows(block);
+    const last = rows[rows.length - 1];
+    const next = last
+      ? { time: hhmmOf(Math.min(1439, minutesOf(last.time || "08:00") + 60)), state: !last.state }
+      : { time: "08:00", state: true };
+    list.insertAdjacentHTML("beforeend", scheduleRowHtml(next));
+    wireRows();
+    updateSchedulePreview(block);
+  };
+
+  enabled.onchange = () => {
+    wrap.hidden = !enabled.checked;
+    updateSchedulePreview(block);
+  };
+
+  wireRows();
+  wrap.hidden = !enabled.checked;
+  updateSchedulePreview(block);
+}
+
+function timeStatusHtml(status) {
+  if (!status) return '<span class="muted">Статус времени недоступен</span>';
+  if (!status.synced) {
+    return `<span class="chip red">время не синхронизировано</span>
+      <span class="muted">Расписание не работает. ${esc(status.last_error || "Нет связи с NTP")}</span>`;
+  }
+  const ago = status.last_sync_ago_seconds ?? 0;
+  const next = status.next_sync_in_seconds ?? 0;
+  return `<span class="chip green">${esc(status.local_time)}</span>
+    <span class="muted">синхронизировано ${Math.floor(ago / 60)} мин назад · следующая через ${Math.floor(next / 60)} мин</span>`;
+}
+
 async function openControllerConfigModal(c) {
   if (!c.is_online) {
     toast("Контроллер не в сети — настройки доступны только для онлайн-устройств", "error");
@@ -235,14 +401,26 @@ async function openControllerConfigModal(c) {
   }
 
   let config;
+  let status = null;
   try {
     config = await api(`/api/controllers/${c.id}/config`);
+    try {
+      status = await api(`/api/controllers/${c.id}/schedule`);
+    } catch { /* статус времени не критичен для редактирования */ }
   } catch (e) {
     toast(e.message, "error");
     return;
   }
 
   const original = JSON.parse(JSON.stringify(config));
+  const tzOptions = TZ_OPTIONS.slice();
+  if (!tzOptions.some(([v]) => v === config.tz_offset_minutes)) {
+    tzOptions.unshift([config.tz_offset_minutes, `Текущее: ${tzLabel(config.tz_offset_minutes)}`]);
+  }
+  const intervals = NTP_INTERVALS.slice();
+  if (!intervals.some(([v]) => v === config.ntp_interval_seconds)) {
+    intervals.unshift([config.ntp_interval_seconds, `Каждые ${Math.round(config.ntp_interval_seconds / 60)} мин`]);
+  }
 
   await openModal({
     title: "Настройки контроллера",
@@ -255,10 +433,37 @@ async function openControllerConfigModal(c) {
         <input name="device_name" value="${esc(config.device_name)}" maxlength="32" required>
       </label>
 
+      <details class="config-time" ${status && !status.synced ? "open" : ""}>
+        <summary>🕒 Время и синхронизация</summary>
+        <div class="time-status" data-time-status>${timeStatusHtml(status)}</div>
+        <label class="field">
+          <span>Часовой пояс</span>
+          <select name="tz_offset_minutes">
+            ${tzOptions.map(([v, label]) => `<option value="${v}" ${v === config.tz_offset_minutes ? "selected" : ""}>${esc(label)}</option>`).join("")}
+          </select>
+        </label>
+        <label class="field">
+          <span>NTP-сервер</span>
+          <input name="ntp_host" value="${esc(config.ntp_host)}" maxlength="64" required>
+        </label>
+        <label class="field">
+          <span>Интервал синхронизации</span>
+          <select name="ntp_interval_seconds">
+            ${intervals.map(([v, label]) => `<option value="${v}" ${v === config.ntp_interval_seconds ? "selected" : ""}>${esc(label)}</option>`).join("")}
+          </select>
+        </label>
+        <button type="button" class="btn small ghost" data-sync>Синхронизировать сейчас</button>
+        <p class="config-note">
+          💡 Без интернета время идёт по внутреннему генератору ESP32 и может плыть.
+          Пока время не синхронизировано, расписание не работает.
+          Часовой пояс — фиксированное смещение, переход на летнее время не учитывается.
+        </p>
+      </details>
+
       <div class="config-relays">
         <div class="config-relays-head">
           <span>Розетки</span>
-          <span class="muted">Имя и состояние при подаче питания</span>
+          <span class="muted">Имя, состояние при подаче питания, расписание</span>
         </div>
         ${config.relays.map((r) => `
           <div class="config-relay" data-relay-id="${r.id}">
@@ -274,36 +479,96 @@ async function openControllerConfigModal(c) {
               <input type="checkbox" name="relay_default_${r.id}" ${r.default_state ? "checked" : ""}>
               <span>Включена по умолчанию (после перезагрузки)</span>
             </label>
+            <label class="switch-row">
+              <input type="checkbox" class="sched-enabled" name="relay_sched_enabled_${r.id}" ${r.schedule_enabled ? "checked" : ""}>
+              <span>⏰ Работать по расписанию</span>
+            </label>
+            <div class="sched-wrap" ${r.schedule_enabled ? "" : "hidden"}>
+              <div class="sched-list">
+                ${(r.schedule || []).map((e) => scheduleRowHtml(e)).join("")}
+              </div>
+              <button type="button" class="btn small ghost sched-add">＋ Добавить событие</button>
+              <p class="sched-preview muted"></p>
+            </div>
           </div>
         `).join("")}
       </div>
 
       <p class="config-note">
         💡 Состояние по умолчанию применится при следующей перезагрузке контроллера.
-        Текущее состояние розеток не изменится.
+        Изменение расписания применяется сразу: розетка перейдёт в состояние,
+        которое предписывает расписание на текущий момент.
+        Ручное переключение держится до следующего события.
       </p>
     `,
-    onSubmit: async (fd) => {
+    onMount: (form) => {
+      form.querySelectorAll(".config-relay").forEach(wireScheduleBlock);
+      form.querySelector("[data-sync]").onclick = async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        btn.classList.add("loading");
+        try {
+          const result = await api(`/api/controllers/${c.id}/time/sync`, "POST");
+          form.querySelector("[data-time-status]").innerHTML = timeStatusHtml(result.status);
+          toast(result.success ? "Время синхронизировано" : ("Не удалось: " + (result.error || "NTP недоступен")),
+                result.success ? "success" : "error");
+        } catch (ex) {
+          toast(ex.message, "error");
+        } finally {
+          btn.disabled = false;
+          btn.classList.remove("loading");
+        }
+      };
+    },
+    onSubmit: async (fd, form) => {
       const payload = {};
+
       const deviceName = fd.get("device_name").trim();
-      if (deviceName !== original.device_name) {
-        payload.device_name = deviceName;
+      if (deviceName !== original.device_name) payload.device_name = deviceName;
+
+      const tz = Number(fd.get("tz_offset_minutes"));
+      if (tz !== original.tz_offset_minutes) {
+        payload.tz_offset_minutes = tz;
+        payload.tz_label = tzLabel(tz);
       }
+      const host = fd.get("ntp_host").trim();
+      if (host !== original.ntp_host) payload.ntp_host = host;
+      const interval = Number(fd.get("ntp_interval_seconds"));
+      if (interval !== original.ntp_interval_seconds) payload.ntp_interval_seconds = interval;
 
       const relayUpdates = [];
       for (const r of original.relays) {
-        const name = fd.get(`relay_name_${r.id}`).trim();
-        const defaultState = fd.get(`relay_default_${r.id}`) === "on";
+        const block = form.querySelector(`.config-relay[data-relay-id="${r.id}"]`);
         const update = { id: r.id };
+
+        const name = fd.get(`relay_name_${r.id}`).trim();
         if (name !== r.name) update.name = name;
+
+        const defaultState = fd.get(`relay_default_${r.id}`) === "on";
         if (defaultState !== r.default_state) update.default_state = defaultState;
+
+        const enabled = fd.get(`relay_sched_enabled_${r.id}`) === "on";
+        if (enabled !== r.schedule_enabled) update.schedule_enabled = enabled;
+
+        const rows = readScheduleRows(block);
+        if (rows.some((e) => !e.time)) {
+          throw new Error(`«${r.name}»: заполните время во всех событиях`);
+        }
+        const normalized = normalizeSchedule(rows);
+        if (normalized.error) throw new Error(`«${r.name}»: ${normalized.error}`);
+        if (enabled && !normalized.events.length) {
+          throw new Error(`«${r.name}»: добавьте хотя бы одно событие или выключите расписание`);
+        }
+        const originalNormalized = normalizeSchedule(r.schedule || []).events || [];
+        if (JSON.stringify(normalized.events) !== JSON.stringify(originalNormalized)) {
+          update.schedule = normalized.events;
+        }
+
         if (Object.keys(update).length > 1) relayUpdates.push(update);
       }
       if (relayUpdates.length) payload.relays = relayUpdates;
 
-      if (!Object.keys(payload).length) {
-        throw new Error("Нет изменений для сохранения");
-      }
+      if (!Object.keys(payload).length) throw new Error("Нет изменений для сохранения");
 
       await api(`/api/controllers/${c.id}/config`, "PATCH", payload);
       toast("Настройки сохранены на устройстве", "success");
@@ -352,6 +617,9 @@ function renderSection(title, controllers) {
 function renderCard(c) {
   const card = document.createElement("section");
   card.className = "card" + (c.is_online ? "" : " offline");
+  const timeWarning = c.is_online && c.time_synced === false
+    ? '<span class="chip amber" title="Время не синхронизировано — расписание не работает">⏱ время</span>'
+    : "";
   card.innerHTML = `
     <div class="card-head">
       <div class="card-title">
@@ -359,6 +627,7 @@ function renderCard(c) {
         <h2>${esc(c.name || c.ip)}</h2>
       </div>
       <div class="card-meta">
+        ${timeWarning}
         <span class="ip">${esc(c.ip)}</span>
         <button class="icon-btn" data-config title="Настройки контроллера" aria-label="Редактировать контроллер и розетки">✏️</button>
         ${isAdmin ? '<button class="icon-btn danger" data-del title="Удалить контроллер" aria-label="Удалить контроллер">🗑</button>' : ""}
@@ -373,7 +642,10 @@ function renderCard(c) {
   const ul = card.querySelector(".relays");
   for (const r of c.relays) {
     const li = document.createElement("li");
-    li.innerHTML = `<span>${esc(r.name || "Розетка " + r.relay_id)}</span>
+    const badge = r.schedule_enabled
+      ? ' <span class="sched-badge" title="Расписание активно">⏰</span>'
+      : "";
+    li.innerHTML = `<span class="relay-label">${esc(r.name || "Розетка " + r.relay_id)}${badge}</span>
       <button class="toggle ${r.state ? "on" : ""}" ${c.is_online ? "" : "disabled"}>
         ${r.state ? "Выключить" : "Включить"}</button>`;
     li.querySelector("button").onclick = guard(async () => {

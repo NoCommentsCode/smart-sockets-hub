@@ -38,6 +38,7 @@ class Controller(Base):
     name: Mapped[str] = mapped_column(String(128), default="")
     version: Mapped[str] = mapped_column(String(32), default="")
     is_online: Mapped[bool] = mapped_column(Boolean, default=False)
+    time_synced: Mapped[bool] = mapped_column(Boolean, default=False)
     last_seen: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     relays: Mapped[list["Relay"]] = relationship(
@@ -55,6 +56,7 @@ class Relay(Base):
     relay_id: Mapped[int] = mapped_column(Integer)
     name: Mapped[str] = mapped_column(String(128), default="")
     state: Mapped[bool] = mapped_column(Boolean, default=False)
+    schedule_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
     controller: Mapped[Controller] = relationship(back_populates="relays")

@@ -15,7 +15,7 @@ class DeviceClient:
     async def _request(self, method: str, path: str, json_data: dict | None = None) -> dict:
         try:
             async with httpx.AsyncClient(
-                timeout=5.0, headers={"X-API-Key": settings.device_api_key}
+                timeout=8.0, headers={"X-API-Key": settings.device_api_key}
             ) as client:
                 resp = await client.request(method, self.base_url + path, json=json_data)
         except httpx.HTTPError as e:
@@ -42,6 +42,12 @@ class DeviceClient:
 
     async def update_config(self, payload: dict) -> dict:
         return await self._request("PATCH", "/api/device/config", json_data=payload)
+
+    async def get_schedule_status(self) -> dict:
+        return await self._request("GET", "/api/schedule/status")
+
+    async def sync_time(self) -> dict:
+        return await self._request("POST", "/api/time/sync")
 
     async def get_relays(self) -> dict:
         return await self._request("GET", "/api/relays/status")

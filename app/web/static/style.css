@@ -425,3 +425,55 @@ body[data-page="login"] { overflow-x: hidden; }
 .modal .btn[data-ok] {
   min-width: 180px;
 }
+
+/* ---------- Время и расписание ---------- */
+.chip.amber { color: var(--amber); background: rgba(251, 191, 36, .12); border-color: rgba(251, 191, 36, .32); }
+
+.config-time {
+  border: 1px solid var(--line); border-radius: 12px;
+  padding: 10px 12px; background: rgba(11, 18, 34, .45);
+}
+.config-time > summary {
+  cursor: pointer; font-size: 14px; font-weight: 600; list-style: none;
+  display: flex; align-items: center; gap: 6px;
+}
+.config-time > summary::-webkit-details-marker { display: none; }
+.config-time[open] > summary { margin-bottom: 12px; }
+.config-time .field + .field { margin-top: 10px; }
+.config-time .btn { margin-top: 12px; }
+
+.time-status {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 8px 10px; margin-bottom: 12px;
+  border-radius: 10px; background: rgba(7, 11, 22, .6); border: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.sched-wrap { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
+.sched-wrap[hidden] { display: none; }
+.sched-list { display: flex; flex-direction: column; gap: 6px; }
+
+.sched-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr) auto;
+  gap: 6px; align-items: center;
+}
+.sched-row input, .sched-row select { padding: 7px 8px; font-size: 13px; }
+.sched-row .icon-btn { width: 32px; height: 32px; font-size: 14px; }
+
+.sched-add { align-self: flex-start; }
+
+.sched-preview {
+  margin: 0; padding: 8px 10px; border-radius: 8px; font-size: 12px; line-height: 1.5;
+  background: rgba(34, 211, 238, .07); border: 1px solid rgba(34, 211, 238, .2);
+  color: var(--cyan); word-break: break-word;
+}
+.sched-preview.muted { background: rgba(138, 148, 184, .07); border-color: var(--line); color: var(--muted); }
+.sched-preview.error { background: rgba(251, 113, 133, .08); border-color: rgba(251, 113, 133, .28); color: var(--red); }
+
+.relay-label { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.sched-badge { font-size: 12px; opacity: .85; }
+
+@media (max-width: 420px) {
+  .sched-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .sched-row .sched-state { grid-column: 1 / -1; }
+}

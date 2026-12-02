@@ -30,8 +30,10 @@ async def _poll_one(controller_id: int) -> None:
             if r:
                 r.name = item.get("name", r.name)
                 r.state = bool(item.get("state", False))
+                r.schedule_enabled = bool(item.get("schedule_enabled", False))
         c.name = info.get("name", c.name)
         c.version = info.get("version", c.version)
+        c.time_synced = bool(info.get("time_synced", False))
         c.is_online = True
         c.last_seen = datetime.now(timezone.utc)
         await db.commit()

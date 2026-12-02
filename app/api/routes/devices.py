@@ -12,7 +12,9 @@ from app.schemas import (
     ControllerConfigUpdate,
     ControllerOut,
     RelayOut,
+    ScheduleStatusOut,
     StateRequest,
+    TimeSyncResult,
 )
 from app.services.device_client import DeviceClient, DeviceError
 from app.services.discovery import discover_and_save
@@ -68,6 +70,15 @@ async def update_controller_config(controller_id: int, data: ControllerConfigUpd
     payload = {}
     if data.device_name is not None:
         payload["device_name"] = data.device_name.strip()
+    if data.tz_offset_minutes is not None:
+        payload["tz_offset_minutes"] = data.tz_offset_minutes
+    if data.tz_label is not None:
+        payload["tz_label"] = data.tz_label.strip()
+    if data.ntp_host is not None:
+        payload["ntp_host"] = data.ntp_host.strip()
+    if data.ntp_interval_seconds is not None:
+        payload["ntp_interval_seconds"] = data.ntp_interval_seconds
+
     if data.relays is not None:
         relays_payload = []
         for item in data.relays:
@@ -76,6 +87,10 @@ async def update_controller_config(controller_id: int, data: ControllerConfigUpd
                 relay_update["name"] = item.name.strip()
             if item.default_state is not None:
                 relay_update["default_state"] = item.default_state
+            if item.schedule_enabled is not None:
+                relay_update["schedule_enabled"] = item.schedule_enabled
+            if item.schedule is not None:
+                relay_update["schedule"] = [e.model_dump() for e in item.schedule]
             if len(relay_update) > 1:
                 relays_payload.append(relay_update)
         if relays_payload:
@@ -96,9 +111,46 @@ async def update_controller_config(controller_id: int, data: ControllerConfigUpd
         relay = by_id.get(item["id"])
         if relay:
             relay.name = item["name"]
+            relay.schedule_enabled = bool(item.get("schedule_enabled", False))
     c.last_seen = datetime.now(timezone.utc)
     await db.commit()
     return updated
+
+
+@router.get("/controllers/{controller_id}/schedule", response_model=ScheduleStatusOut)
+async def get_schedule_status(controller_id: int,
+                              user: User = Depends(get_current_user),
+                              db: AsyncSession = Depends(get_db)):
+    c = await db.get(Controller, controller_id)
+    if not c:
+        raise HTTPException(404, "Контроллер не найден")
+    if not c.is_online:
+        raise HTTPException(503, "Контроллер не в сети")
+    try:
+        return await DeviceClient(c.ip).get_schedule_status()
+    except DeviceError as e:
+        raise HTTPException(502, f"Не удалось получить статус расписания: {e}")
+
+
+@router.post("/controllers/{controller_id}/time/sync", response_model=TimeSyncResult)
+async def sync_controller_time(controller_id: int,
+                               user: User = Depends(get_current_user),
+                               db: AsyncSession = Depends(get_db)):
+    c = await db.get(Controller, controller_id)
+    if not c:
+        raise HTTPException(404, "Контроллер не найден")
+    if not c.is_online:
+        raise HTTPException(503, "Контроллер не в сети")
+    try:
+        result = await DeviceClient(c.ip).sync_time()
+    except DeviceError as e:
+        raise HTTPException(502, f"Не удалось синхронизировать время: {e}")
+
+    if result.get("success"):
+        c.time_synced = True
+        c.last_seen = datetime.now(timezone.utc)
+        await db.commit()
+    return result
 
 
 @router.post("/relays/all")
